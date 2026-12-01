@@ -163,7 +163,37 @@
     btn.classList.toggle("is-ready", ready);
   }
 
-  function saveBlob(blob, filename) {
+  async function chooseSaveTarget(filename) {
+    if (typeof window.showSaveFilePicker !== "function" || !window.isSecureContext) return null;
+    const ext = filename.split(".").pop().toLowerCase();
+    const mimeByExt = { gif: "image/gif", jpg: "image/jpeg", jpeg: "image/jpeg", mp4: "video/mp4", mov: "video/quicktime", mkv: "video/x-matroska", webm: "video/webm", zip: "application/zip" };
+    const mime = mimeByExt[ext];
+    if (!mime) return null;
+    try {
+      return await window.showSaveFilePicker({
+        suggestedName: filename,
+        types: [{ description: ext.toUpperCase() + " 파일", accept: { [mime]: ["." + ext] } }],
+      });
+    } catch (err) {
+      if (err && err.name === "AbortError") return false;
+      console.warn("저장 위치 선택을 사용할 수 없어 브라우저 다운로드로 전환합니다.", err);
+      return null;
+    }
+  }
+
+  async function writeSaveTarget(handle, blob) {
+    const writable = await handle.createWritable();
+    await writable.write(blob);
+    await writable.close();
+  }
+
+  async function saveBlob(blob, filename, targetPromise) {
+    const target = targetPromise === undefined ? await chooseSaveTarget(filename) : await targetPromise;
+    if (target === false) return false;
+    if (target) {
+      await writeSaveTarget(target, blob);
+      return true;
+    }
     const a = document.createElement("a");
     const url = URL.createObjectURL(blob);
     a.href = url;
@@ -172,7 +202,9 @@
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 15000);
+    return true;
   }
+  window.saveBlobToLocation = saveBlob;
 
   const CRC_TABLE = (() => {
     const table = new Uint32Array(256);
@@ -455,6 +487,7 @@
 
   async function ensureFfmpeg() {
     if (ffmpegApi && ffmpegApi.isLoaded()) return ffmpegApi;
+    if (!window.crossOriginIsolated) throw new Error("cross-origin-isolated-required");
     if (!window.FFmpeg || typeof FFmpeg.createFFmpeg !== "function") throw new Error("엔진 없음");
     if (!loadPromise) {
       loadPromise = (async () => {
@@ -561,106 +594,29 @@
     });
   }
 
-  function sleep(ms) {
-    return new Promise((resolve) => setTimeout(resolve, ms));
+  const videoFormatMimes = { mp4: "video/mp4", mov: "video/quicktime", mkv: "video/x-matroska", webm: "video/webm" };
+  function buildGifVideoArgs(format, width, height) {
+    if (!Object.prototype.hasOwnProperty.call(videoFormatMimes, format)) throw new Error("unsupported-format");
+    const args = ["-y", "-i", "in.gif", "-vf", `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=0xdff4ff`, "-vsync", "0", "-an"];
+    if (format === "webm") args.push("-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "-crf", "34", "-b:v", "0", "-threads", "1", "-pix_fmt", "yuv420p");
+    else args.push("-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", "-threads", "1", "-pix_fmt", "yuv420p");
+    if (format === "mp4" || format === "mov") args.push("-movflags", "+faststart");
+    args.push("out." + format);
+    return args;
   }
 
-  function pickRecorderMime() {
-    if (typeof MediaRecorder === "undefined") return "";
-    const types = ["video/webm;codecs=vp8", "video/webm;codecs=vp9", "video/webm"];
-    return types.find((type) => MediaRecorder.isTypeSupported(type)) || "";
+  async function gifToVideo(file, width, ratioId, format, onRatio) {
+    if (!Object.prototype.hasOwnProperty.call(videoFormatMimes, format)) throw new Error("unsupported-format");
+    const info = await inspectGif(file);
+    if (!info || !info.width || !info.height) throw new Error("invalid-gif");
+    const size = outputSize(info.width, info.height, Math.max(1, info.frames || 30), width, ratioId);
+    const blob = await gifToVideoFormat(file, size.width, size.height, format, onRatio);
+    const mime = videoFormatMimes[format];
+    if (!blob || blob.size < 300 || blob.type !== mime) throw new Error("empty-video");
+    return { blob, ext: format };
   }
 
-  function frameHoldMs(image) {
-    const us = Number(image && image.duration) || 0;
-    if (us >= 20000 && us < 600000000) return us / 1000;
-    return 100;
-  }
-
-  async function gifToVideoCanvas(file, targetWidth, ratioId, canvas, onRatio) {
-    const mime = pickRecorderMime();
-    if (!mime || typeof ImageDecoder !== "function") throw new Error("no-canvas");
-    const decoder = new ImageDecoder({ data: await file.arrayBuffer(), type: "image/gif" });
-    let stream = null;
-    let rec = null;
-    try {
-      await decoder.tracks.ready;
-      const track = decoder.tracks.selectedTrack;
-      if (!track) throw new Error("no-track");
-      const first = await decoder.decode({ frameIndex: 0 });
-      const srcW = first.image.displayWidth || first.image.codedWidth || 2;
-      const srcH = first.image.displayHeight || first.image.codedHeight || 2;
-      const count = track.frameCount || 1;
-      const size = outputSize(srcW, srcH, count, targetWidth, ratioId);
-      const width = size.width;
-      const height = size.height;
-      canvas.width = width;
-      canvas.height = height;
-      const ctx = canvas.getContext("2d", { alpha: false });
-      stream = canvas.captureStream(30);
-      const videoTrack = stream.getVideoTracks()[0];
-      rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 2500000 });
-      const chunks = [];
-      rec.ondataavailable = (event) => { if (event.data && event.data.size) chunks.push(event.data); };
-      const stopped = new Promise((resolve, reject) => {
-        rec.onstop = resolve;
-        rec.onerror = () => reject(new Error("record"));
-      });
-      const paintHold = async (image) => {
-        const hold = frameHoldMs(image);
-        const ticks = Math.max(1, Math.round(hold / 40));
-        for (let tick = 0; tick < ticks; tick += 1) {
-          drawContain(ctx, image, width, height);
-          if (videoTrack && videoTrack.requestFrame) videoTrack.requestFrame();
-          await sleep(hold / ticks);
-        }
-      };
-      rec.start(200);
-      await paintHold(first.image);
-      first.image.close();
-      if (onRatio) onRatio(1 / count);
-      for (let i = 1; i < count; i += 1) {
-        const decoded = await decoder.decode({ frameIndex: i });
-        await paintHold(decoded.image);
-        decoded.image.close();
-        if (onRatio) onRatio((i + 1) / count);
-      }
-      if (rec.state === "recording") rec.stop();
-      await stopped;
-      const blob = new Blob(chunks, { type: "video/webm" });
-      if (blob.size < 300) throw new Error("empty-video");
-      return { blob, ext: "webm" };
-    } finally {
-      if (rec && rec.state === "recording") {
-        try { rec.stop(); } catch (err) { /* 녹화가 이미 끝난 경우 */ }
-      }
-      if (stream) stream.getTracks().forEach((item) => item.stop());
-      try { decoder.close(); } catch (err) { /* 디코더가 이미 닫힘 */ }
-    }
-  }
-
-  async function gifToVideo(file, width, ratioId, canvas, onRatio) {
-    try {
-      return await gifToVideoCanvas(file, width, ratioId, canvas, onRatio);
-    } catch (err) {
-      console.warn(err);
-      let srcW = width;
-      let srcH = width;
-      try {
-        const info = await inspectGif(file);
-        if (info && info.width) {
-          srcW = info.width;
-          srcH = info.height || width;
-        }
-      } catch (probeErr) { /* 비율은 선택한 값으로 맞춥니다. */ }
-      const size = outputSize(srcW, srcH, 30, width, ratioId);
-      const blob = await gifToMp4(file, size.width, size.height, onRatio);
-      if (!blob || blob.size < 300) throw new Error("empty-video");
-      return { blob, ext: "mp4" };
-    }
-  }
-
-  async function gifToMp4(file, width, height, onRatio) {
+  async function gifToVideoFormat(file, width, height, format, onRatio) {
     return withFfmpeg(async (ffmpeg) => {
       const bytes = new Uint8Array(await file.arrayBuffer());
       ffmpeg.FS("writeFile", "in.gif", bytes);
@@ -668,23 +624,40 @@
       ffmpeg.setProgress(({ ratio }) => {
         if (onRatio && Number.isFinite(ratio)) onRatio(Math.max(0, Math.min(1, ratio)));
       });
+      const args = buildGifVideoArgs(format, width, height);
+      const outputName = "out." + format;
       try {
-        await runCommand(ffmpeg, [
-          "-i", "in.gif",
-          "-vf", `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=0xdff4ff`,
-          "-c:v", "libx264",
-          "-pix_fmt", "yuv420p",
-          "-movflags", "+faststart",
-          "-an",
-          "out.mp4",
-        ]);
-        return toBlob(ffmpeg.FS("readFile", "out.mp4"), "video/mp4");
+        await runCommand(ffmpeg, args);
+        return toBlob(ffmpeg.FS("readFile", outputName), videoFormatMimes[format]);
       } finally {
         try { ffmpeg.FS("unlink", "in.gif"); } catch (err) { /* 정리 */ }
-        try { ffmpeg.FS("unlink", "out.mp4"); } catch (err) { /* 정리 */ }
+        try { ffmpeg.FS("unlink", outputName); } catch (err) { /* 정리 */ }
       }
     });
   }
+
+  window.convertEditorGifBlobToMp4 = async function (blob) {
+    return withFfmpeg(async (ffmpeg) => {
+      ffmpeg.FS("writeFile", "editor-in.gif", new Uint8Array(await blob.arrayBuffer()));
+      ffmpeg.setLogger(() => {});
+      ffmpeg.setProgress(() => {});
+      try {
+        await runCommand(ffmpeg, [
+          "-y",
+          "-i", "editor-in.gif",
+          "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+          "-vsync", "0", "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24", "-threads", "1",
+          "-pix_fmt", "yuv420p", "-movflags", "+faststart", "editor-out.mp4",
+        ]);
+        const result = toBlob(ffmpeg.FS("readFile", "editor-out.mp4"), "video/mp4");
+        if (result.size < 300) throw new Error("MP4 변환 결과가 비어 있습니다.");
+        return result;
+      } finally {
+        try { ffmpeg.FS("unlink", "editor-in.gif"); } catch (err) { /* 정리 */ }
+        try { ffmpeg.FS("unlink", "editor-out.mp4"); } catch (err) { /* 정리 */ }
+      }
+    });
+  };
 
   function parseGif(bytes) {
     if (!bytes || bytes.length < 13) return null;
@@ -920,11 +893,17 @@
     });
     if (bad || !picked.length) return;
     const named = uniqueNames(picked);
-    if (named.length === 1) saveBlob(named[0].blob, named[0].filename);
+    if (named.length === 1) {
+      const saved = await saveBlob(named[0].blob, named[0].filename);
+      if (!saved) return;
+    }
     else {
+      const zipName = "GIF생성기_완료파일.zip";
+      const targetPromise = chooseSaveTarget(zipName);
       const packed = [];
       for (const item of named) packed.push({ name: item.filename, data: new Uint8Array(await item.blob.arrayBuffer()) });
-      saveBlob(new Blob([zipStore(packed)], { type: "application/zip" }), "GIF생성기_완료파일.zip");
+      const saved = await saveBlob(new Blob([zipStore(packed)], { type: "application/zip" }), zipName, targetPromise);
+      if (!saved) return;
     }
     renderDock();
     closeModal();
@@ -2004,7 +1983,7 @@
       </div>
       <div class="drop" data-role="drop" tabindex="0">
         <strong>GIF 파일을 끌어다 놓으세요</strong>
-        <p>이 영역은 GIF만 받아서 동영상으로 바꿉니다.</p>
+        <p>GIF를 MP4, MOV, MKV 또는 WebM 동영상으로 변환합니다.</p>
         <button type="button" class="btn" data-action="browse">GIF 파일 선택</button>
         <p>여러 개 가능 · 파일당 최대 5GB</p>
         <input class="file-input" data-role="file" type="file" accept=".gif,image/gif" multiple>
@@ -2032,8 +2011,8 @@
         <img alt="올린 GIF 미리보기">
         <div class="info"></div>
         ${sizeFieldsHtml()}
-        <canvas data-role="canvas"></canvas>
-        <button type="button" class="btn btn--convert" data-action="convert">동영상으로 변환</button>
+        <label class="field">동영상 형식<select data-role="video-format"><option value="mp4">MP4 · 호환성 높음</option><option value="mov">MOV</option><option value="mkv">MKV</option><option value="webm">WebM</option></select></label>
+        <button type="button" class="btn btn--convert" data-action="convert">선택한 형식으로 변환</button>
         ${waveHtml()}
         <p class="status" data-role="status" aria-live="polite"></p>
       </article>`);
@@ -2077,8 +2056,8 @@
         card.classList.add("is-converting");
         try {
           const width = snapWidth(widthNum.value || widthRange.value);
-          const canvas = $("[data-role=canvas]", card);
-          const made = await gifToVideo(file, width, readRatio(card), canvas, (ratio) => {
+          const format = $("[data-role=video-format]", card).value;
+          const made = await gifToVideo(file, width, readRatio(card), format, (ratio) => {
             setWave(bar, ratio);
             status.textContent = "GIF를 동영상으로 바꾸는 중 · " + Math.round(ratio * 100) + "%";
           });
@@ -2089,12 +2068,16 @@
           });
           setWave(bar, 1);
           setReady(downloadBtn, true);
-          status.textContent = "동영상이 완성되었습니다. 오른쪽 다운로드 버튼을 누르세요.";
+          status.textContent = `${made.ext.toUpperCase()} 동영상이 완성되었습니다. 다운로드를 누르면 저장 위치를 선택할 수 있습니다.`;
         } catch (err) {
           console.error(err);
           status.textContent = err && err.message === "timeout"
             ? "변환 시간이 너무 길어 멈추었습니다. 가로 크기를 줄이거나 더 짧은 GIF로 다시 시도해 주세요."
-            : "이 GIF는 동영상으로 바꾸지 못했습니다. 다른 GIF로 다시 시도해 주세요.";
+            : err && err.message === "invalid-gif"
+              ? "GIF 프레임을 읽지 못했습니다. 정상적으로 재생되는 GIF인지 확인해 주세요."
+              : err && err.message === "cross-origin-isolated-required"
+                ? "변환 엔진을 실행할 수 없습니다. 폴더의 시작.bat을 실행해 열린 주소에서 다시 시도해 주세요. index.html을 직접 열면 동영상 변환이 작동하지 않습니다."
+              : `변환에 실패했습니다${err && err.message ? ": " + err.message : ""}. server.py로 연 페이지인지 확인하고 다시 시도해 주세요.`;
           status.classList.add("is-bad");
         } finally {
           busy = false;
