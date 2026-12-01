@@ -595,6 +595,86 @@
   }
 
   const videoFormatMimes = { mp4: "video/mp4", mov: "video/quicktime", mkv: "video/x-matroska", webm: "video/webm" };
+  const recorderMimeChoices = {
+    mp4: ["video/mp4;codecs=avc1.42E01E", "video/mp4"],
+    mov: ["video/quicktime"],
+    mkv: ["video/x-matroska"],
+    webm: ["video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"],
+  };
+  function recorderMime(format) {
+    if (!window.MediaRecorder || typeof MediaRecorder.isTypeSupported !== "function") return "";
+    return (recorderMimeChoices[format] || []).find((mime) => MediaRecorder.isTypeSupported(mime)) || "";
+  }
+
+  function canUseFfmpeg() {
+    return Boolean(window.crossOriginIsolated && location.protocol !== "file:");
+  }
+
+  function configureGifVideoFormats(select) {
+    if (canUseFfmpeg()) return;
+    let firstAvailable = "";
+    [...select.options].forEach((option) => {
+      const available = Boolean(recorderMime(option.value));
+      option.disabled = !available;
+      if (!available) option.textContent += " · 서버 필요";
+      if (available && !firstAvailable) firstAvailable = option.value;
+    });
+    if (firstAvailable) select.value = firstAvailable;
+  }
+
+  async function gifToVideoRecorder(file, info, width, height, format, onRatio) {
+    const mime = recorderMime(format);
+    if (!mime) throw new Error("format-requires-server");
+    if (!HTMLCanvasElement.prototype.captureStream) throw new Error("recording-unavailable");
+    const sourceUrl = URL.createObjectURL(file);
+    const image = new Image();
+    let stream = null;
+    let recorder = null;
+    try {
+      await new Promise((resolve, reject) => {
+        image.onload = resolve;
+        image.onerror = () => reject(new Error("invalid-gif"));
+        image.src = sourceUrl;
+      });
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext("2d");
+      stream = canvas.captureStream(30);
+      recorder = new MediaRecorder(stream, { mimeType: mime });
+      const chunks = [];
+      const duration = Math.min(30, Math.max(0.5, Number(info.duration) || 1.5));
+      const stopped = new Promise((resolve, reject) => {
+        recorder.ondataavailable = (event) => { if (event.data && event.data.size) chunks.push(event.data); };
+        recorder.onstop = resolve;
+        recorder.onerror = (event) => reject(event.error || new Error("recording-failed"));
+      });
+      recorder.start();
+      const start = performance.now();
+      await new Promise((resolve) => {
+        const drawFrame = (now) => {
+          drawContain(ctx, image, width, height);
+          const ratio = Math.min(1, Math.max(0, (now - start) / (duration * 1000)));
+          if (onRatio) onRatio(ratio);
+          if (ratio >= 1) resolve();
+          else requestAnimationFrame(drawFrame);
+        };
+        requestAnimationFrame(drawFrame);
+      });
+      recorder.stop();
+      await stopped;
+      const blob = new Blob(chunks, { type: recorder.mimeType || mime });
+      if (blob.size < 300) throw new Error("empty-video");
+      return blob;
+    } finally {
+      if (recorder && recorder.state !== "inactive") {
+        try { recorder.stop(); } catch (err) { /* 이미 종료된 녹화 */ }
+      }
+      if (stream) stream.getTracks().forEach((track) => track.stop());
+      URL.revokeObjectURL(sourceUrl);
+    }
+  }
+
   function buildGifVideoArgs(format, width, height) {
     if (!Object.prototype.hasOwnProperty.call(videoFormatMimes, format)) throw new Error("unsupported-format");
     const args = ["-y", "-i", "in.gif", "-vf", `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=0xdff4ff`, "-vsync", "0", "-an"];
@@ -610,9 +690,11 @@
     const info = await inspectGif(file);
     if (!info || !info.width || !info.height) throw new Error("invalid-gif");
     const size = outputSize(info.width, info.height, Math.max(1, info.frames || 30), width, ratioId);
-    const blob = await gifToVideoFormat(file, size.width, size.height, format, onRatio);
+    const blob = canUseFfmpeg()
+      ? await gifToVideoFormat(file, size.width, size.height, format, onRatio)
+      : await gifToVideoRecorder(file, info, size.width, size.height, format, onRatio);
     const mime = videoFormatMimes[format];
-    if (!blob || blob.size < 300 || blob.type !== mime) throw new Error("empty-video");
+    if (!blob || blob.size < 300 || !String(blob.type).toLowerCase().startsWith(mime)) throw new Error("empty-video");
     return { blob, ext: format };
   }
 
@@ -2037,6 +2119,7 @@
       const downloadBtn = $("[data-action=download]", card);
       const convertBtn = $("[data-action=convert]", card);
       const status = $("[data-role=status]", card);
+      configureGifVideoFormats($("[data-role=video-format]", card));
       let busy = false;
       bindRatios(card);
       widthRange.addEventListener("input", () => { widthNum.value = widthRange.value; });
@@ -2075,8 +2158,10 @@
             ? "변환 시간이 너무 길어 멈추었습니다. 가로 크기를 줄이거나 더 짧은 GIF로 다시 시도해 주세요."
             : err && err.message === "invalid-gif"
               ? "GIF 프레임을 읽지 못했습니다. 정상적으로 재생되는 GIF인지 확인해 주세요."
-              : err && err.message === "cross-origin-isolated-required"
-                ? "변환 엔진을 실행할 수 없습니다. 폴더의 시작.bat을 실행해 열린 주소에서 다시 시도해 주세요. index.html을 직접 열면 동영상 변환이 작동하지 않습니다."
+              : err && err.message === "format-requires-server"
+                ? "선택한 형식은 브라우저에서 직접 만들 수 없습니다. MP4·MOV·MKV는 시작.bat을 실행한 페이지에서 변환하거나 WebM을 선택해 주세요."
+                : err && err.message === "recording-unavailable"
+                  ? "이 브라우저에는 GIF 동영상 녹화 기능이 없습니다. Chrome 또는 Edge에서 다시 시도해 주세요."
               : `변환에 실패했습니다${err && err.message ? ": " + err.message : ""}. server.py로 연 페이지인지 확인하고 다시 시도해 주세요.`;
           status.classList.add("is-bad");
         } finally {
