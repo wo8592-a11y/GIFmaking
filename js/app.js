@@ -1087,6 +1087,10 @@
               <button type="button" class="trim__handle trim__handle--in" data-handle="in" aria-label="시작 지점"></button>
               <button type="button" class="trim__handle trim__handle--out" data-handle="out" aria-label="끝 지점"></button>
             </div>
+            <div class="trim__sliders" aria-label="구간 슬라이더">
+              <label>시작 <input data-role="in-slider" type="range" min="0" max="1000" value="0" aria-label="시작 지점 슬라이더"></label>
+              <label>끝 <input data-role="out-slider" type="range" min="0" max="1000" value="1000" aria-label="끝 지점 슬라이더"></label>
+            </div>
             <div class="subs__form">
               <label>시작(초) <input data-role="in" type="number" min="0" step="0.1" value="0"></label>
               <label>끝(초) <input data-role="out" type="number" min="0" step="0.1" value="0"></label>
@@ -1266,6 +1270,10 @@
       if (document.activeElement !== outInput) outInput.value = round2(state.end);
       inInput.max = state.duration || 0;
       outInput.max = state.duration || 0;
+      const inSlider = $(`[data-role="in-slider"]`, root);
+      const outSlider = $(`[data-role="out-slider"]`, root);
+      if (inSlider) inSlider.value = String(Math.round(left * 10));
+      if (outSlider) outSlider.value = String(Math.round((left + width) * 10));
       updateEstimate();
       renderCues();
     }
@@ -1403,6 +1411,7 @@
       video.removeAttribute("src");
       video.load();
       stage.classList.remove("has-video", "is-converting");
+      root.classList.remove("has-source");
       bad.hidden = true;
       result.hidden = true;
       resultImg.removeAttribute("src");
@@ -1552,6 +1561,7 @@
       state.start = 0;
       state.end = Math.min(MAX_SPAN, state.duration);
       enableReady(true);
+      root.classList.add("has-source");
       renderInfo();
       renderTrim();
       setStatus("30FPS로 자를 준비가 되었습니다. 구간은 최대 20초입니다.");
@@ -1707,6 +1717,10 @@
     [inInput, outInput].forEach((input) => input.addEventListener("change", () => {
       setSelection(Number(inInput.value) || 0, Number(outInput.value) || 0, "out");
     }));
+    const inSlider = $(`[data-role="in-slider"]`, root);
+    const outSlider = $(`[data-role="out-slider"]`, root);
+    inSlider.addEventListener("input", () => setSelection(Number(inSlider.value) / 1000 * state.duration, state.end, "in"));
+    outSlider.addEventListener("input", () => setSelection(state.start, Number(outSlider.value) / 1000 * state.duration, "out"));
     subRail.addEventListener("pointerdown", (event) => {
       const which = event.target.dataset ? event.target.dataset.sub : "";
       if (!which) return;

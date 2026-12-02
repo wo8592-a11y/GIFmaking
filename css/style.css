@@ -398,6 +398,10 @@ main {
 
 .stage__empty { color: #24607f; font-weight: 700; padding: 28px; text-align: center; }
 
+/* Keep the uploaded clip in the upload area's place instead of leaving a dead drop box above it. */
+.lane.has-source .drop { display: none; }
+.lane.has-source .stage { margin-top: 0; }
+
 .subtitle-overlay {
   position: absolute;
   left: 16px;
@@ -469,6 +473,10 @@ main {
   background: #d7eef8;
   touch-action: none;
 }
+
+.trim__sliders { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 10px 2px 2px; }
+.trim__sliders label { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 8px; color: #05486e; font-size: 13px; font-weight: 800; }
+.trim__sliders input { width: 100%; min-width: 0; accent-color: #087eaa; }
 
 .subs__rail { background: #ffe7c2; height: 44px; }
 
